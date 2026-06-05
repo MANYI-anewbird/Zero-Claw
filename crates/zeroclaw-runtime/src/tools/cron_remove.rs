@@ -54,14 +54,17 @@ impl Tool for CronRemoveTool {
     }
 
     fn description(&self) -> &str {
-        "Remove a cron job by id"
+        "Remove a cron job by id or name"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "job_id": { "type": "string" }
+                "job_id": {
+                    "type": "string",
+                    "description": "ID or name of the cron job to remove. Accepts either the UUID returned by cron_add/cron_list or the human-readable job name (case-insensitive). No need to call cron_list first."
+                }
             },
             "required": ["job_id"]
         })
@@ -76,7 +79,7 @@ impl Tool for CronRemoveTool {
             });
         }
 
-        let job_id = match args.get("job_id").and_then(serde_json::Value::as_str) {
+        let raw_id = match args.get("job_id").and_then(serde_json::Value::as_str) {
             Some(v) if !v.trim().is_empty() => v,
             _ => {
                 return Ok(ToolResult {
@@ -87,11 +90,22 @@ impl Tool for CronRemoveTool {
             }
         };
 
+        let job_id = match cron::resolve_job_id_or_name(&self.config, raw_id) {
+            Ok(id) => id,
+            Err(e) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: String::new(),
+                    error: Some(e.to_string()),
+                });
+            }
+        };
+
         if let Some(blocked) = self.enforce_mutation_allowed("cron_remove") {
             return Ok(blocked);
         }
 
-        match cron::remove_job(&self.config, job_id) {
+        match cron::remove_job(&self.config, &job_id) {
             Ok(()) => Ok(ToolResult {
                 success: true,
                 output: format!("Removed cron job {job_id}"),
@@ -241,5 +255,28 @@ mod tests {
                 .contains("Rate limit exceeded")
         );
         assert_eq!(cron::list_jobs(&cfg).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn removes_job_by_name() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        cron::add_shell_job(
+            &cfg,
+            TEST_AGENT,
+            Some("daily_sync".into()),
+            crate::cron::Schedule::Cron {
+                expr: "0 8 * * *".into(),
+                tz: None,
+            },
+            "echo ok",
+        )
+        .unwrap();
+        let tool = CronRemoveTool::new(cfg.clone(), test_security(&cfg));
+
+        let result = tool.execute(json!({"job_id": "daily_sync"})).await.unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
     }
 }
