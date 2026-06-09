@@ -75,9 +75,9 @@ const DEFAULT_MAX_TOOL_ITERATIONS: usize = 10;
 // History management moved to `super::history`.
 pub use super::history::{
     append_or_merge_system_message, canonicalize_tool_result_media_markers, emergency_history_trim,
-    estimate_history_tokens, fast_trim_tool_results, load_interactive_session_history,
-    normalize_system_messages, save_interactive_session_history, trim_history,
-    truncate_tool_result,
+    estimate_history_tokens, estimate_system_floor_tokens, fast_trim_tool_results,
+    load_interactive_session_history, normalize_system_messages, save_interactive_session_history,
+    trim_history, truncate_tool_result,
 };
 
 /// Minimum user-message length (in chars) for auto-save to memory.
@@ -1335,6 +1335,9 @@ pub async fn run_tool_call_loop(
     // Accumulated display text across all tool-loop calls.
     let mut accumulated_display_text = String::new();
     let mut malformed_tool_protocol_retries: usize = 0;
+    // Emit the "system prompt + tool defs exceed budget" remediation warning at
+    // most once per user message instead of on every iteration (#5808).
+    let mut context_floor_warned = false;
 
     for iteration in 0..max_iterations {
         let mut seen_tool_signatures: HashSet<(String, String)> = HashSet::new();
@@ -1366,30 +1369,51 @@ pub async fn run_tool_call_loop(
         if context_token_budget > 0 {
             let estimated = estimate_history_tokens(history);
             if estimated > context_token_budget {
-                ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"estimated": estimated, "budget": context_token_budget, "iteration": iteration + 1})), "Preemptive context trim: estimated tokens exceed budget");
-                let chars_saved = fast_trim_tool_results(history, 4);
-                if chars_saved > 0 {
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                // The system prompt + inlined tool definitions form an
+                // irreducible floor the pruner can never drop. When that floor
+                // alone meets or exceeds the budget, trimming conversation
+                // history is futile: it only sheds the tool results the agent
+                // just produced, so the next iteration re-runs the same calls
+                // in a loop (#5808). Warn once with a remediation hint and skip
+                // the destructive trim — the context compressor (which can
+                // shrink the tool surface / system prompt against the model's
+                // real window) is the correct recovery layer, and useful
+                // history stays intact in the meantime.
+                let system_floor = estimate_system_floor_tokens(history);
+                if system_floor >= context_token_budget {
+                    if !context_floor_warned {
+                        context_floor_warned = true;
+                        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"system_floor": system_floor, "budget": context_token_budget, "error_key": "context_floor_exceeds_budget"})), "System prompt and tool definitions alone exceed the context budget; raise agent.max_context_tokens or disable unused integrations. Skipping preemptive history trim to avoid re-running tool calls.");
+                    }
+                } else {
+                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"estimated": estimated, "budget": context_token_budget, "iteration": iteration + 1})), "Preemptive context trim: estimated tokens exceed budget");
+                    let chars_saved = fast_trim_tool_results(history, 4);
+                    if chars_saved > 0 {
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
                             .with_attrs(::serde_json::json!({"chars_saved": chars_saved})),
-                        "Preemptive fast-trim applied"
-                    );
-                }
-                // If still over budget, use the history pruner for deeper cleanup
-                let recheck = estimate_history_tokens(history);
-                if recheck > context_token_budget {
-                    let stats = crate::agent::history_pruner::prune_history(
-                        history,
-                        &crate::agent::history_pruner::HistoryPrunerConfig {
-                            enabled: true,
-                            max_tokens: context_token_budget,
-                            keep_recent: 4,
-                            collapse_tool_results: true,
-                        },
-                    );
-                    if stats.dropped_messages > 0 || stats.collapsed_pairs > 0 {
-                        ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"collapsed": stats.collapsed_pairs, "dropped": stats.dropped_messages})), "Preemptive history prune applied");
+                            "Preemptive fast-trim applied"
+                        );
+                    }
+                    // If still over budget, use the history pruner for deeper cleanup
+                    let recheck = estimate_history_tokens(history);
+                    if recheck > context_token_budget {
+                        let stats = crate::agent::history_pruner::prune_history(
+                            history,
+                            &crate::agent::history_pruner::HistoryPrunerConfig {
+                                enabled: true,
+                                max_tokens: context_token_budget,
+                                keep_recent: 4,
+                                collapse_tool_results: true,
+                            },
+                        );
+                        if stats.dropped_messages > 0 || stats.collapsed_pairs > 0 {
+                            ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"collapsed": stats.collapsed_pairs, "dropped": stats.dropped_messages})), "Preemptive history prune applied");
+                        }
                     }
                 }
             }
@@ -11010,6 +11034,28 @@ Let me check the result."#;
         ];
         let tokens = super::estimate_history_tokens(&history);
         assert_eq!(tokens, 23);
+    }
+
+    #[test]
+    fn estimate_system_floor_counts_only_system_messages() {
+        let history = vec![
+            ChatMessage::system("You are helpful."), // 16 chars → 4 + 4 = 8
+            ChatMessage::user("What is Rust?"),      // counted by history, not floor
+            ChatMessage::assistant("A language."),   // counted by history, not floor
+        ];
+        // Floor = system message only; conversation turns are prunable.
+        assert_eq!(super::estimate_system_floor_tokens(&history), 8);
+        assert!(
+            super::estimate_system_floor_tokens(&history)
+                < super::estimate_history_tokens(&history)
+        );
+    }
+
+    #[test]
+    fn estimate_system_floor_empty_and_no_system() {
+        assert_eq!(super::estimate_system_floor_tokens(&[]), 0);
+        let history = vec![ChatMessage::user("hi"), ChatMessage::assistant("yo")];
+        assert_eq!(super::estimate_system_floor_tokens(&history), 0);
     }
 
     #[tokio::test]
