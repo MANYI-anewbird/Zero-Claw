@@ -302,15 +302,33 @@ pub fn emergency_history_trim(
     dropped
 }
 
+/// Estimate the token cost of a single message using the ~4 chars/token
+/// heuristic plus ~4 framing tokens (role, delimiters). Single-sourced so the
+/// history and system-floor estimates stay in lock-step.
+fn estimate_message_tokens(message: &ChatMessage) -> usize {
+    message.content.len().div_ceil(4) + 4
+}
+
 /// Estimate token count for a message history using ~4 chars/token heuristic.
 /// Includes a small overhead per message for role/framing tokens.
 pub fn estimate_history_tokens(history: &[ChatMessage]) -> usize {
+    history.iter().map(estimate_message_tokens).sum()
+}
+
+/// Estimate the irreducible token floor of a history: the content preemptive
+/// trimming can never drop. That is every `system` message (system prompt +
+/// inlined tool definitions), which `prune_history` always protects.
+///
+/// When this floor alone exceeds the context budget, no amount of conversation
+/// trimming can bring the request under budget — trimming only sheds the tool
+/// results the agent just produced, so the next iteration re-runs the same
+/// calls in a loop (#5808). Callers use this to detect that condition and warn
+/// instead of looping. Mirrors `estimate_history_tokens`' heuristic exactly.
+pub fn estimate_system_floor_tokens(history: &[ChatMessage]) -> usize {
     history
         .iter()
-        .map(|m| {
-            // ~4 chars per token + ~4 framing tokens per message (role, delimiters)
-            m.content.len().div_ceil(4) + 4
-        })
+        .filter(|m| m.role == "system")
+        .map(estimate_message_tokens)
         .sum()
 }
 
