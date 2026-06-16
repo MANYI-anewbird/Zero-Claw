@@ -71,7 +71,7 @@ pub(crate) mod tool_specs;
 pub(crate) mod vision_route;
 
 pub(crate) use call_prep::{PreparedToolCalls, prepare_tool_calls};
-pub(crate) use context::TurnCtx;
+pub(crate) use context::{TurnCtx, TurnMeta};
 pub(crate) use context_recovery::{record_llm_failure, try_recover_context_overflow};
 #[cfg(test)]
 pub(crate) use delivery_defaults::maybe_inject_channel_delivery_defaults;
@@ -115,7 +115,6 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
@@ -186,6 +185,8 @@ pub async fn run_tool_call_loop(
     mut new_messages_out: Option<&mut Vec<ChatMessage>>,
     knobs: &LoopKnobs,
     mut image_cache: Option<&mut zeroclaw_providers::multimodal::LocalImageCache>,
+    agent_alias: Option<&str>,
+    turn_id: &str,
 ) -> Result<String> {
     let max_iterations = if max_tool_iterations == 0 {
         DEFAULT_MAX_TOOL_ITERATIONS
@@ -193,7 +194,6 @@ pub async fn run_tool_call_loop(
         max_tool_iterations
     };
 
-    let turn_id = Uuid::new_v4().to_string();
     let loop_started_at = Instant::now();
     let loop_ignore_tools: HashSet<&str> = pacing
         .loop_ignore_tools
@@ -234,7 +234,8 @@ pub async fn run_tool_call_loop(
         pacing,
         strict_tool_parsing,
         channel,
-        turn_id: &turn_id,
+        turn_id,
+        agent_alias,
     };
 
     for iteration in 0..max_iterations {
@@ -406,15 +407,7 @@ pub async fn run_tool_call_loop(
                 )
             }
             Err(e) => {
-                record_llm_failure(
-                    observer,
-                    provider_name,
-                    model,
-                    llm_started_at,
-                    iteration,
-                    &turn_id,
-                    &e,
-                );
+                record_llm_failure(&ctx, llm_started_at, iteration, &e);
                 let recovered = try_recover_context_overflow(history, &e, iteration);
                 if recovered {
                     continue;
@@ -619,11 +612,13 @@ pub async fn run_tool_call_loop(
         )
         .await;
 
+        let meta = ctx.meta();
         let execution_result = if allow_parallel_execution && executable_calls.len() > 1 {
             execute_tools_parallel(
                 &executable_calls,
                 tools_registry,
                 activated_tools,
+                &meta,
                 observer,
                 cancellation_token.as_ref(),
                 receipt_generator,
@@ -634,6 +629,7 @@ pub async fn run_tool_call_loop(
                 &executable_calls,
                 tools_registry,
                 activated_tools,
+                &meta,
                 observer,
                 cancellation_token.as_ref(),
                 receipt_generator,
@@ -704,7 +700,7 @@ pub async fn run_tool_call_loop(
             collected_receipts,
             model,
             iteration,
-            &turn_id,
+            turn_id,
         )?;
 
         if !cancelled_mid_batch {
@@ -716,7 +712,7 @@ pub async fn run_tool_call_loop(
                 &mut last_tool_output_hash,
                 model,
                 iteration,
-                &turn_id,
+                turn_id,
             )?;
         }
 
@@ -748,7 +744,7 @@ pub async fn run_tool_call_loop(
         cancellation_token.as_ref(),
         max_iterations,
         accumulated_display_text,
-        &turn_id,
+        turn_id,
         knobs,
         new_messages_out,
     )

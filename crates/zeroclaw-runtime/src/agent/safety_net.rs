@@ -443,6 +443,7 @@ async fn safety_net_thinking_never_leaks_into_draft_or_chunks() {
     })];
     let mut history = vec![ChatMessage::user("hi")];
     let (dtx, mut drx) = mpsc::channel(256);
+    let turn_id = uuid::Uuid::new_v4().to_string();
     let result = crate::agent::loop_::run_tool_call_loop(
         &provider,
         &mut history,
@@ -478,6 +479,8 @@ async fn safety_net_thinking_never_leaks_into_draft_or_chunks() {
         None, // new_messages_out
         &crate::agent::loop_::LoopKnobs::default(),
         None,
+        None,
+        &turn_id,
     )
     .await
     .expect("loop should succeed");
@@ -830,6 +833,7 @@ async fn safety_net_task_locals_probe_per_entry_path() {
         seen: Arc::clone(&seen),
     })];
     let mut history = vec![ChatMessage::user("probe")];
+    let turn_id = uuid::Uuid::new_v4().to_string();
     crate::agent::loop_::scope_thread_id(
         Some("thread-1".into()),
         crate::agent::loop_::scope_session_key(Some("session-1".into()), async {
@@ -868,6 +872,8 @@ async fn safety_net_task_locals_probe_per_entry_path() {
                 None, // new_messages_out
                 &crate::agent::loop_::LoopKnobs::default(),
                 None,
+                None,
+                &turn_id,
             )
             .await
         }),
