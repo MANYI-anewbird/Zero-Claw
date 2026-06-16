@@ -8,6 +8,7 @@ use anyhow::Result;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+use super::turn::TurnMeta;
 use crate::approval::ApprovalManager;
 use crate::observability::{Observer, ObserverEvent};
 use crate::tools::Tool;
@@ -36,12 +37,13 @@ pub struct ToolExecutionOutcome {
 
 // ── Single tool execution ────────────────────────────────────────────────
 
-pub async fn execute_one_tool(
+pub(crate) async fn execute_one_tool(
     call_name: &str,
     call_arguments: serde_json::Value,
     tool_call_id: Option<&str>,
     tools_registry: &[Box<dyn Tool>],
     activated_tools: Option<&std::sync::Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
+    meta: &TurnMeta<'_>,
     observer: &dyn Observer,
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
@@ -58,9 +60,9 @@ pub async fn execute_one_tool(
         tool: call_name.to_string(),
         tool_call_id: tool_call_id_owned.clone(),
         arguments: Some(full_args.clone()),
-        channel: None,
-        agent_alias: None,
-        turn_id: None,
+        channel: Some(meta.channel_name.to_string()),
+        agent_alias: meta.agent_alias.map(|s| s.to_string()),
+        turn_id: Some(meta.turn_id.to_string()),
     });
     let start = Instant::now();
 
@@ -81,9 +83,9 @@ pub async fn execute_one_tool(
             success: false,
             arguments: Some(full_args.clone()),
             result: Some(scrubbed_reason.clone()),
-            channel: None,
-            agent_alias: None,
-            turn_id: None,
+            channel: Some(meta.channel_name.to_string()),
+            agent_alias: meta.agent_alias.map(|s| s.to_string()),
+            turn_id: Some(meta.turn_id.to_string()),
         });
         return Ok(ToolExecutionOutcome {
             output: reason,
@@ -183,9 +185,9 @@ pub async fn execute_one_tool(
                     success: true,
                     arguments: Some(full_args.clone()),
                     result: Some(output.clone()),
-                    channel: None,
-                    agent_alias: None,
-                    turn_id: None,
+                    channel: Some(meta.channel_name.to_string()),
+                    agent_alias: meta.agent_alias.map(|s| s.to_string()),
+                    turn_id: Some(meta.turn_id.to_string()),
                 });
                 Ok(ToolExecutionOutcome {
                     output,
@@ -204,9 +206,9 @@ pub async fn execute_one_tool(
                     success: false,
                     arguments: Some(full_args.clone()),
                     result: Some(scrubbed_reason.clone()),
-                    channel: None,
-                    agent_alias: None,
-                    turn_id: None,
+                    channel: Some(meta.channel_name.to_string()),
+                    agent_alias: meta.agent_alias.map(|s| s.to_string()),
+                    turn_id: Some(meta.turn_id.to_string()),
                 });
                 Ok(ToolExecutionOutcome {
                     output: format!("Error: {reason}"),
@@ -242,9 +244,9 @@ pub async fn execute_one_tool(
                 success: false,
                 arguments: Some(full_args.clone()),
                 result: Some(scrubbed_reason.clone()),
-                channel: None,
-                agent_alias: None,
-                turn_id: None,
+                channel: Some(meta.channel_name.to_string()),
+                agent_alias: meta.agent_alias.map(|s| s.to_string()),
+                turn_id: Some(meta.turn_id.to_string()),
             });
             Ok(ToolExecutionOutcome {
                 output: reason,
@@ -288,10 +290,11 @@ pub fn should_execute_tools_in_parallel(
 
 // ── Parallel execution ───────────────────────────────────────────────────
 
-pub async fn execute_tools_parallel(
+pub(crate) async fn execute_tools_parallel(
     tool_calls: &[ParsedToolCall],
     tools_registry: &[Box<dyn Tool>],
     activated_tools: Option<&std::sync::Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
+    meta: &TurnMeta<'_>,
     observer: &dyn Observer,
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
@@ -305,6 +308,7 @@ pub async fn execute_tools_parallel(
                 call.tool_call_id.as_deref(),
                 tools_registry,
                 activated_tools,
+                meta,
                 observer,
                 cancellation_token,
                 receipt_generator,
@@ -324,10 +328,11 @@ pub async fn execute_tools_parallel(
 /// a tool that fires the token never lets a later call start, and a cancel
 /// that interrupts a running tool drops that call's outcome. Callers detect
 /// the cut-short batch by comparing lengths.
-pub async fn execute_tools_sequential(
+pub(crate) async fn execute_tools_sequential(
     tool_calls: &[ParsedToolCall],
     tools_registry: &[Box<dyn Tool>],
     activated_tools: Option<&std::sync::Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
+    meta: &TurnMeta<'_>,
     observer: &dyn Observer,
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
@@ -344,6 +349,7 @@ pub async fn execute_tools_sequential(
             call.tool_call_id.as_deref(),
             tools_registry,
             activated_tools,
+            meta,
             observer,
             cancellation_token,
             receipt_generator,
