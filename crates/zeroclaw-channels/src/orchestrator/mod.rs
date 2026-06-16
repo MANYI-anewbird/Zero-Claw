@@ -4497,6 +4497,7 @@ async fn process_channel_message_body(
         }
     });
     let loop_knobs = LoopKnobs::default();
+    let turn_id = uuid::Uuid::new_v4().to_string();
     let (llm_result, fallback_info) = scope_provider_fallback(async {
         let llm_result = loop {
             let loop_result = tokio::select! {
@@ -4563,6 +4564,8 @@ async fn process_channel_message_body(
                         None, // new_messages_out
                         &loop_knobs,
                     None,
+                    Some(ctx.agent_alias.as_str()), // agent_alias
+                    &turn_id,                        // turn_id
 ),
                     ),
                     ),
@@ -4622,9 +4625,9 @@ async fn process_channel_message_body(
                         ctx.observer.record_event(&ObserverEvent::AgentStart {
                             model_provider: route.model_provider.clone(),
                             model: route.model.clone(),
-                            channel: None,
-                            agent_alias: None,
-                            turn_id: None,
+                            channel: Some(msg.channel.to_string()),
+                            agent_alias: Some(ctx.agent_alias.to_string()),
+                            turn_id: Some(turn_id.clone()),
                         });
 
                         continue;

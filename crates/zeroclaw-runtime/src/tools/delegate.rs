@@ -1839,6 +1839,7 @@ impl DelegateTool {
             .flatten();
         let receipt_generator = receipt_scope.as_ref().map(|s| &s.generator);
         let collected_receipts = receipt_scope.as_ref().map(|s| s.collector.as_ref());
+        let turn_id = uuid::Uuid::new_v4().to_string();
         let result = tokio::time::timeout(
             Duration::from_secs(agentic_timeout_secs),
             run_tool_call_loop(
@@ -1878,6 +1879,8 @@ impl DelegateTool {
                 None, // new_messages_out
                 &LoopKnobs::default(),
                 None,
+                Some(agent_name), // agent_alias
+                &turn_id,         // turn_id
             )
             .instrument(::zeroclaw_log::attribution_span!(
                 &crate::agent::AgentAttribution(agent_name)

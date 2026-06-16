@@ -90,6 +90,7 @@ pub async fn maybe_run_skill_review(
     review_history.push(ChatMessage::user(&review_input));
 
     let receipts: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let turn_id = uuid::Uuid::new_v4().to_string();
 
     let result = SKILL_REVIEW_ACTIVE
         .scope((), async {
@@ -128,6 +129,8 @@ pub async fn maybe_run_skill_review(
                 None, // new_messages_out
                 &crate::agent::loop_::LoopKnobs::default(),
                 None, // image_cache
+                None, // agent_alias
+                &turn_id,
             )
             .await
         })
