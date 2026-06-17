@@ -255,6 +255,13 @@ zc-dashboard-section-by-agent = By Agent
 zc-dashboard-section-command = Command
 zc-dashboard-section-prompt = Prompt
 zc-dashboard-section-last-output = Last Output
+zc-dashboard-section-manual-run = Manual Run
+zc-dashboard-section-recent-runs = Recent Runs
+zc-dashboard-loading-runs = Loading runs…
+zc-dashboard-runs-error = Failed to load runs
+zc-dashboard-no-runs = No runs recorded yet
+zc-dashboard-run-succeeded = Run succeeded
+zc-dashboard-run-failed = Run failed
 
 zc-dashboard-help-next-tab = Next tab
 zc-dashboard-help-prev-tab = Previous tab
@@ -276,6 +283,7 @@ zc-dashboard-help-jump-top = Jump to top
 zc-dashboard-help-open-detail = Open detail pane
 zc-dashboard-help-search-filter = Search / filter
 zc-dashboard-help-kill-session = Kill session
+zc-dashboard-help-trigger-cron = Run selected cron job now
 
 zc-dashboard-yes = yes
 zc-dashboard-no = no
