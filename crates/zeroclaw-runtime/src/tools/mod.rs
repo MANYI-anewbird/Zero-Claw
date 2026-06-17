@@ -109,6 +109,7 @@ pub use zeroclaw_tools::pushover::PushoverTool;
 pub use zeroclaw_tools::reaction::ReactionTool;
 pub use zeroclaw_tools::report_template_tool::ReportTemplateTool;
 pub use zeroclaw_tools::screenshot::ScreenshotTool;
+pub use zeroclaw_tools::send_via::{SendViaTool, TurnRoutingHandle};
 pub use zeroclaw_tools::sessions::{
     SessionDeleteTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
     SessionsListTool, SessionsSendTool,
@@ -441,6 +442,7 @@ pub struct AllToolsResult {
     /// Pre-boxed Arcs of every tool (before policy filter). Used by
     /// skill-scoped builtin elevation to resolve targets at registration.
     pub unfiltered_tool_arcs: Vec<Arc<dyn Tool>>,
+    pub turn_routing: TurnRoutingHandle,
 }
 
 /// Create full tool registry including memory tools and optional Composio
@@ -1197,6 +1199,24 @@ pub fn all_tools_with_runtime(
         AskUserTool::new(security.clone(), ask_user_handle.as_ref().cloned().unwrap());
     tool_arcs.push(Arc::new(ask_user_tool));
 
+    // Per-turn routing tool — shares ask_user's channel map (populated by start_channels).
+    let turn_routing: TurnRoutingHandle = Arc::new(Mutex::new(Vec::new()));
+    {
+        let agent_peer_groups: HashMap<String, zeroclaw_config::multi_agent::PeerGroupConfig> =
+            root_config
+                .peer_groups
+                .iter()
+                .filter(|(_, pg)| pg.agents.iter().any(|a| a.as_str() == agent_alias))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+        tool_arcs.push(Arc::new(SendViaTool::new(
+            security.clone(),
+            ask_user_handle.as_ref().cloned().unwrap(),
+            Arc::new(agent_peer_groups),
+            Arc::clone(&turn_routing),
+        )));
+    }
+
     // Human escalation tool — always registered; owns its own late-bound channel map.
     let escalate_handle: Option<PerToolChannelHandle> = Some(Arc::new(RwLock::new(HashMap::new())));
     let escalate_tool = EscalateToHumanTool::new(
@@ -1243,6 +1263,7 @@ pub fn all_tools_with_runtime(
                     reaction_handle,
                     poll_handle: Some(poll_handle),
                     escalate_handle,
+                    turn_routing,
                 };
             }
 
@@ -1447,6 +1468,7 @@ pub fn all_tools_with_runtime(
         reaction_handle,
         poll_handle: Some(poll_handle),
         escalate_handle,
+        turn_routing,
     }
 }
 
