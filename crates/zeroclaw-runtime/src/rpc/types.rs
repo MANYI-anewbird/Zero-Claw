@@ -691,6 +691,7 @@ rpc_type! {
         pub from: String,
         pub to: String,
         pub renamed: bool,
+        pub warnings: Vec<String>,
     }
 }
 

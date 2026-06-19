@@ -196,6 +196,14 @@ zc-dashboard-memory-not-configured = Memory is not configured yet. Use Quickstar
 zc-dashboard-search-action-apply = apply
 zc-dashboard-search-action-cancel = cancel
 zc-dashboard-search-prefix = search:
+zc-dashboard-agent-rename-action-apply = rename
+zc-dashboard-agent-rename-action-cancel = cancel
+zc-dashboard-agent-rename-prefix = rename:
+zc-dashboard-agent-rename-empty = Agent name cannot be empty
+zc-dashboard-agent-rename-unchanged = Agent name unchanged
+zc-dashboard-agent-rename-success = Renamed { $from } to { $to }
+zc-dashboard-agent-rename-success-warnings = Renamed { $from } to { $to } with warnings: { $warnings }
+zc-dashboard-agent-rename-failed = Rename failed: { $error }
 
 zc-dashboard-label-connected = Connected
 zc-dashboard-label-server = Server
@@ -276,6 +284,9 @@ zc-dashboard-help-jump-top = Jump to top
 zc-dashboard-help-open-detail = Open detail pane
 zc-dashboard-help-search-filter = Search / filter
 zc-dashboard-help-kill-session = Kill session
+zc-dashboard-help-rename-agent = Rename agent
+zc-dashboard-help-apply-rename = Apply rename
+zc-dashboard-help-cancel-rename = Cancel rename
 
 zc-dashboard-yes = yes
 zc-dashboard-no = no
