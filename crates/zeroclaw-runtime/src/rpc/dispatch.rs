@@ -326,6 +326,75 @@ fn model_provider_ref_from_provider_profile_prop(prop: &str) -> Option<String> {
     }
 }
 
+fn alias_kind_for_map_path(path: &str) -> Option<zeroclaw_config::alias_refs::AliasKind> {
+    use zeroclaw_config::alias_refs::{AliasKind, ProviderCategory};
+
+    if path == "agents" {
+        return Some(AliasKind::Agent);
+    }
+
+    if let Some(rest) = path.strip_prefix("providers.") {
+        let (cat, family) = rest.split_once('.')?;
+        if family.is_empty() || family.contains('.') {
+            return None;
+        }
+        let category = match cat {
+            "models" => ProviderCategory::Models,
+            "tts" => ProviderCategory::Tts,
+            "transcription" => ProviderCategory::Transcription,
+            _ => return None,
+        };
+        return Some(AliasKind::Provider {
+            category,
+            family: family.to_string(),
+        });
+    }
+
+    if let Some(ty) = path.strip_prefix("channels.") {
+        if ty.is_empty() || ty.contains('.') {
+            return None;
+        }
+        return Some(AliasKind::Channel {
+            channel_type: ty.to_string(),
+        });
+    }
+
+    None
+}
+
+fn rename_error_to_rpc(
+    path: &str,
+    from: &str,
+    err: zeroclaw_config::alias_refs::RenameError,
+) -> JsonRpcError {
+    use zeroclaw_config::alias_refs::RenameError;
+    let code = match err {
+        RenameError::PostCondition(_) => INTERNAL_ERROR,
+        _ => INVALID_PARAMS,
+    };
+    rpc_err(code, format!("{path}.{from}: {err}"))
+}
+
+async fn move_renamed_agent_workspace(
+    old_workspace: &std::path::Path,
+    new_workspace: &std::path::Path,
+) -> Option<String> {
+    if old_workspace == new_workspace || !old_workspace.exists() {
+        return None;
+    }
+    if let Some(parent) = new_workspace.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    match tokio::fs::rename(old_workspace, new_workspace).await {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "workspace move {} -> {} failed: {err}",
+            old_workspace.display(),
+            new_workspace.display()
+        )),
+    }
+}
+
 /// Per-connection dispatcher. Shared state lives in [`RpcContext`].
 pub struct RpcDispatcher {
     ctx: Arc<RpcContext>,
@@ -380,6 +449,18 @@ impl RpcDispatcher {
     /// the clone (with cleared dirty set) back.
     async fn flush_config(&self) -> Result<(), JsonRpcError> {
         let mut snapshot = self.ctx.config.read().clone();
+        snapshot
+            .save_dirty()
+            .await
+            .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config save failed: {e}")))?;
+        *self.ctx.config.write() = snapshot;
+        Ok(())
+    }
+
+    async fn save_and_swap_config(
+        &self,
+        mut snapshot: zeroclaw_config::schema::Config,
+    ) -> Result<(), JsonRpcError> {
         snapshot
             .save_dirty()
             .await
@@ -2695,6 +2776,10 @@ impl RpcDispatcher {
 
     async fn handle_config_map_key_rename(&self, params: &Value) -> RpcResult {
         let req: ConfigMapKeyRenameParams = parse_params(params)?;
+        if let Some(kind) = alias_kind_for_map_path(&req.path) {
+            return self.handle_config_alias_rename(req, kind).await;
+        }
+
         let renamed = {
             let mut config = self.ctx.config.write();
             let renamed = config
@@ -2714,7 +2799,107 @@ impl RpcDispatcher {
             from: req.from,
             to: req.to,
             renamed,
+            warnings: Vec::new(),
         })
+    }
+
+    async fn handle_config_alias_rename(
+        &self,
+        req: ConfigMapKeyRenameParams,
+        kind: zeroclaw_config::alias_refs::AliasKind,
+    ) -> RpcResult {
+        let is_agent = matches!(kind, zeroclaw_config::alias_refs::AliasKind::Agent);
+        let mut working = self.ctx.config.read().clone();
+        let old_workspace = is_agent.then(|| working.agent_workspace_dir(&req.from));
+
+        let report = zeroclaw_config::alias_refs::rename_with_cascade(
+            &mut working,
+            &kind,
+            &req.from,
+            &req.to,
+        )
+        .map_err(|e| rename_error_to_rpc(&req.path, &req.from, e))?;
+        for path in &report.dirty_paths {
+            working.mark_dirty(path);
+        }
+        let new_workspace = is_agent.then(|| working.agent_workspace_dir(&req.to));
+
+        self.save_and_swap_config(working.clone()).await?;
+
+        let mut warnings = Vec::new();
+        if let (Some(old_workspace), Some(new_workspace)) = (old_workspace, new_workspace) {
+            warnings.extend(move_renamed_agent_workspace(&old_workspace, &new_workspace).await);
+            warnings.extend(
+                self.rename_agent_owned_state(&working, &req.from, &req.to)
+                    .await,
+            );
+        }
+
+        to_result(ConfigMapKeyRenameResult {
+            path: req.path,
+            from: report.old_alias,
+            to: report.new_alias,
+            renamed: true,
+            warnings,
+        })
+    }
+
+    async fn rename_agent_owned_state(
+        &self,
+        config: &zeroclaw_config::schema::Config,
+        from: &str,
+        to: &str,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut memory_rows = 0usize;
+        let mut cron_jobs = 0usize;
+        let mut acp_sessions = 0usize;
+        let mut sessions_repointed = 0usize;
+
+        if let Some(mem) = &self.ctx.memory {
+            match mem.rename_agent(from, to).await {
+                Ok(n) => memory_rows = n,
+                Err(e) => warnings.push(format!("memory rename: {e}")),
+            }
+        }
+
+        match crate::cron::rename_jobs_by_agent(config, from, to) {
+            Ok(n) => cron_jobs = n,
+            Err(e) => warnings.push(format!("cron rename: {e}")),
+        }
+
+        match &self.ctx.acp_session_store {
+            Some(store) => match store.rename_sessions_by_agent(from, to) {
+                Ok(n) => acp_sessions = n,
+                Err(e) => warnings.push(format!("acp rename: {e}")),
+            },
+            None => warnings.push("acp store unavailable".to_string()),
+        }
+
+        if let Some(backend) = &self.ctx.session_backend {
+            match backend.rename_agent_attribution(from, to) {
+                Ok(n) => sessions_repointed = n,
+                Err(e) => warnings.push(format!("session attribution rename: {e}")),
+            }
+        }
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "from": from,
+                    "to": to,
+                    "memory": memory_rows,
+                    "cron": cron_jobs,
+                    "acp": acp_sessions,
+                    "sessions": sessions_repointed,
+                    "warnings": warnings.clone(),
+                })
+            ),
+            "agent renamed with RPC owned-state cascade"
+        );
+
+        warnings
     }
 
     fn handle_config_templates(&self) -> RpcResult {
@@ -4135,6 +4320,104 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let dispatcher = RpcDispatcher::new(ctx, tx, "test-peer".into());
         (dispatcher, sessions, chat_backend, acp_store)
+    }
+
+    fn make_agent_rename_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
+        use zeroclaw_config::multi_agent::{AccessMode, AgentAlias, PeerGroupConfig};
+        use zeroclaw_config::schema::AliasedAgentConfig;
+
+        let mut config = zeroclaw_config::schema::Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().join("data"),
+            ..Default::default()
+        };
+        config.heartbeat.enabled = true;
+        config.heartbeat.agent = "alpha".to_string();
+        config.acp.default_agent = Some("alpha".to_string());
+
+        let mut alpha = AliasedAgentConfig {
+            delegates: vec!["alpha".to_string()],
+            ..Default::default()
+        };
+        alpha
+            .workspace
+            .access
+            .insert(AgentAlias::new("alpha"), AccessMode::Read);
+        config.agents.insert("alpha".to_string(), alpha);
+
+        let mut reviewer = AliasedAgentConfig {
+            delegates: vec!["alpha".to_string()],
+            ..Default::default()
+        };
+        reviewer
+            .workspace
+            .read_memory_from
+            .push(AgentAlias::new("alpha"));
+        config.agents.insert("reviewer".to_string(), reviewer);
+
+        let mut group = PeerGroupConfig::default();
+        group.agents.push(AgentAlias::new("alpha"));
+        config.peer_groups.insert("crew".to_string(), group);
+
+        config
+    }
+
+    #[tokio::test]
+    async fn config_map_key_rename_uses_agent_cascade() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_agent_rename_test_config(&tmp);
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _sessions, _chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let result = dispatcher
+            .handle_config_map_key_rename(&json!({
+                "path": "agents",
+                "from": "alpha",
+                "to": "beta"
+            }))
+            .await
+            .expect("agent rename must succeed");
+
+        assert_eq!(result["renamed"], true);
+        assert_eq!(result["path"], "agents");
+        assert_eq!(result["from"], "alpha");
+        assert_eq!(result["to"], "beta");
+        assert!(
+            result["warnings"].as_array().unwrap().is_empty(),
+            "test stores should make owned-state cascade warning-free: {result:?}"
+        );
+
+        let config = dispatcher.ctx.config.read().clone();
+        assert!(!config.agents.contains_key("alpha"));
+        assert!(config.agents.contains_key("beta"));
+        assert_eq!(config.heartbeat.agent, "beta");
+        assert_eq!(config.acp.default_agent.as_deref(), Some("beta"));
+        assert_eq!(config.agents["beta"].delegates, vec!["beta".to_string()]);
+        assert!(
+            config.agents["beta"]
+                .workspace
+                .access
+                .contains_key(&zeroclaw_config::multi_agent::AgentAlias::new("beta"))
+        );
+        assert_eq!(
+            config.agents["reviewer"].delegates,
+            vec!["beta".to_string()]
+        );
+        assert_eq!(
+            config.agents["reviewer"].workspace.read_memory_from,
+            vec![zeroclaw_config::multi_agent::AgentAlias::new("beta")]
+        );
+        assert_eq!(
+            config.peer_groups["crew"].agents,
+            vec![zeroclaw_config::multi_agent::AgentAlias::new("beta")]
+        );
+
+        let written = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(written.contains("[agents.beta]"), "{written}");
+        assert!(!written.contains("[agents.alpha]"), "{written}");
+        assert!(written.contains("agent = \"beta\""), "{written}");
+        assert!(written.contains("default_agent = \"beta\""), "{written}");
     }
 
     /// chat_mode=acp creates a row in acp-sessions.db, sessions.db stays empty
