@@ -2220,13 +2220,36 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
         let is_group = Self::is_group_message(message);
         if self.mention_only && is_group {
-            let bot_username = self.bot_username.lock();
-            if let Some(ref bot_username) = *bot_username {
-                if !Self::contains_bot_mention(text, bot_username) {
+            // Bypass mention_only gate for replies to THIS bot's own
+            // messages. Check the replied-to message's username against
+            // our cached bot username (not just is_bot, which would
+            // match any bot in the group).
+            let is_reply_to_this_bot = {
+                let bot_username = self.bot_username.lock();
+                bot_username.as_ref().and_then(|bot_name| {
+                    let reply_from = message
+                        .get("reply_to_message")
+                        .and_then(|r| r.get("from"))?;
+                    let reply_username = reply_from.get("username").and_then(|u| u.as_str())?;
+                    // Normalize: strip leading @ if present
+                    let normalized = reply_username.trim_start_matches('@');
+                    if normalized.eq_ignore_ascii_case(bot_name) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }) == Some(true)
+            };
+
+            if !is_reply_to_this_bot {
+                let bot_username = self.bot_username.lock();
+                if let Some(ref bot_username) = *bot_username {
+                    if !Self::contains_bot_mention(text, bot_username) {
+                        return None;
+                    }
+                } else {
                     return None;
                 }
-            } else {
-                return None;
             }
         }
 
@@ -7640,5 +7663,108 @@ mod tests {
     fn non_approval_callback_data_is_ignored() {
         let cb_data = "some_other_action:data";
         assert!(cb_data.strip_prefix("approval:").is_none());
+    }
+
+    #[test]
+    fn mention_only_reply_to_this_bot_bypasses_gate() {
+        // Regression test for #5866 — reply to this bot's message should
+        // bypass mention_only without an explicit @mention.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            true, // mention_only
+        );
+        {
+            let mut cache = ch.bot_username.lock();
+            *cache = Some("mybot".to_string());
+        }
+
+        let update = serde_json::json!({
+            "update_id": 100,
+            "message": {
+                "message_id": 500,
+                "text": "what about this?",
+                "from": { "id": 999, "username": "alice" },
+                "chat": { "id": -100_200_300, "type": "group" },
+                "reply_to_message": {
+                    "message_id": 499,
+                    "from": { "id": 42, "username": "mybot", "is_bot": true },
+                    "text": "here is my answer"
+                }
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_some(),
+            "reply to this bot should bypass mention_only gate"
+        );
+    }
+
+    #[test]
+    fn mention_only_reply_to_different_bot_is_dropped() {
+        // In a group with multiple bots, replying to a different bot
+        // should NOT bypass the mention_only gate.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            true, // mention_only
+        );
+        {
+            let mut cache = ch.bot_username.lock();
+            *cache = Some("mybot".to_string());
+        }
+
+        let update = serde_json::json!({
+            "update_id": 101,
+            "message": {
+                "message_id": 501,
+                "text": "hey other bot",
+                "from": { "id": 999, "username": "alice" },
+                "chat": { "id": -100_200_300, "type": "group" },
+                "reply_to_message": {
+                    "message_id": 498,
+                    "from": { "id": 77, "username": "otherbot", "is_bot": true },
+                    "text": "other bot reply"
+                }
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "reply to a different bot should NOT bypass mention_only gate"
+        );
+    }
+
+    #[test]
+    fn mention_only_group_non_mention_message_is_dropped() {
+        // Normal group message without @mention or reply-to-bot should
+        // still be dropped when mention_only is true.
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            true, // mention_only
+        );
+        {
+            let mut cache = ch.bot_username.lock();
+            *cache = Some("mybot".to_string());
+        }
+
+        let update = serde_json::json!({
+            "update_id": 102,
+            "message": {
+                "message_id": 502,
+                "text": "just a regular message",
+                "from": { "id": 999, "username": "alice" },
+                "chat": { "id": -100_200_300, "type": "group" }
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "non-mention group message should be dropped when mention_only=true"
+        );
     }
 }
