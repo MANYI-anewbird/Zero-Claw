@@ -212,6 +212,31 @@ pub fn get_job(config: &Config, job_id: &str) -> Result<CronJob> {
     Ok(job)
 }
 
+/// Resolve a job by UUID or by name (case-insensitive). Returns the resolved
+/// job ID. Errors if the name matches zero or multiple jobs.
+pub fn resolve_job_id_or_name(config: &Config, id_or_name: &str) -> Result<String> {
+    // Fast path: try exact ID lookup first.
+    if let Ok(job) = get_job(config, id_or_name) {
+        return Ok(job.id);
+    }
+
+    // Fallback: search by name.
+    let jobs = list_jobs(config)?;
+    let lower = id_or_name.to_lowercase();
+    let matches: Vec<&CronJob> = jobs
+        .iter()
+        .filter(|j| j.name.as_deref().is_some_and(|n| n.to_lowercase() == lower))
+        .collect();
+
+    match matches.len() {
+        0 => anyhow::bail!("No cron job found with id or name '{id_or_name}'"),
+        1 => Ok(matches[0].id.clone()),
+        n => anyhow::bail!(
+            "Ambiguous name '{id_or_name}': matched {n} jobs — use the job ID instead"
+        ),
+    }
+}
+
 pub fn remove_job(config: &Config, id: &str) -> Result<()> {
     let changed = with_initialized_connection(config, |conn| {
         conn.execute("DELETE FROM cron_jobs WHERE id = ?1", params![id])
