@@ -904,6 +904,8 @@ impl Agent {
                 self.history.push(ConversationMessage::Chat(msg.clone()));
             }
         }
+        // Enforce history window so seeded sessions respect max_history.
+        self.trim_history();
     }
 
     /// Hydrate the agent with a full `ConversationMessage` history (e.g. restored
