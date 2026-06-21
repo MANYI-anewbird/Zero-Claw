@@ -276,7 +276,7 @@ pub async fn execute(config: &mut Config, op: Operation, approved: bool) -> Resu
                     let interactive =
                         std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
                     let launch = interactive
-                        && dialoguer::Confirm::new()
+                        && dialoguer::Confirm::with_theme(super::theme::prompt_theme())
                             .with_prompt(crate::ta(
                                 "cli-onboard-talk-confirm",
                                 &[("alias", &alias)],

@@ -20,6 +20,7 @@ mod overview;
 mod planner;
 mod setup;
 mod setup_assistant;
+mod theme;
 
 use std::io::IsTerminal;
 
@@ -101,7 +102,7 @@ async fn run_interactive(config: &mut Config) -> Result<()> {
     println!();
 
     loop {
-        let input: String = dialoguer::Input::new()
+        let input: String = dialoguer::Input::with_theme(theme::prompt_theme())
             .with_prompt(crate::t("cli-onboard-prompt", "you"))
             .allow_empty(true)
             .interact_text()?;
@@ -124,7 +125,7 @@ async fn run_interactive(config: &mut Config) -> Result<()> {
 
         let outcome = if op.is_persistent() {
             execute::print_plan(&op);
-            let approve = dialoguer::Confirm::new()
+            let approve = dialoguer::Confirm::with_theme(theme::prompt_theme())
                 .with_prompt(crate::t("cli-onboard-apply-prompt", "Apply this change?"))
                 .default(false)
                 .interact()?;
