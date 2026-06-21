@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+use zeroclaw_api::media::MediaAttachment;
 use zeroclaw_config::schema::{StreamMode, WeComWsConfig};
 use zeroclaw_runtime::i18n;
 
@@ -30,6 +31,8 @@ const WECOM_HTTP_TIMEOUT_SECS: u64 = 60;
 const WECOM_CONNECT_TIMEOUT_SECS: u64 = 15;
 const WECOM_WS_READY_WAIT_SECS: u64 = 10;
 const WECOM_WS_READY_POLL_MILLIS: u64 = 100;
+const WECOM_ACCESS_TOKEN_REFRESH_SKEW_SECS: u64 = 300;
+const WECOM_ACCESS_TOKEN_DEFAULT_EXPIRES_SECS: u64 = 7200;
 const WECOM_STREAM_CONFLICT_MAX_RETRIES: usize = 3;
 const WECOM_STREAM_CONFLICT_RETRY_BASE_MILLIS: u64 = 150;
 const WECOM_IDEMPOTENCY_MAX_KEYS: usize = 4096;
@@ -188,6 +191,20 @@ struct WeComRuntimeConfig {
     proxy_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedAccessToken {
+    token: String,
+    expires_at: Instant,
+}
+
+impl CachedAccessToken {
+    fn is_fresh(&self, now: Instant) -> bool {
+        self.expires_at
+            .checked_duration_since(now)
+            .is_some_and(|ttl| ttl > Duration::from_secs(WECOM_ACCESS_TOKEN_REFRESH_SKEW_SECS))
+    }
+}
+
 // ── MediaDecryptor (per-attachment AES key) ──────────────────────────
 
 struct MediaDecryptor;
@@ -243,6 +260,7 @@ pub struct WeComWsChannel {
     last_cleanup: Arc<Mutex<Instant>>,
     idempotency: Arc<SimpleIdempotencyStore>,
     req_id_map: Arc<Mutex<HashMap<String, String>>>, // stream_id → req_id
+    access_token_cache: Arc<Mutex<Option<CachedAccessToken>>>,
 }
 
 // ── Construction + WS helpers ────────────────────────────────────────
@@ -298,6 +316,7 @@ impl WeComWsChannel {
             last_cleanup: Arc::new(Mutex::new(Instant::now())),
             idempotency: Arc::new(SimpleIdempotencyStore::new()),
             req_id_map: Arc::new(Mutex::new(HashMap::new())),
+            access_token_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1431,9 +1450,177 @@ impl WeComWsChannel {
 
         Ok(())
     }
-}
 
-// ── Channel trait impl ───────────────────────────────────────────────
+    /// Upload a media file and send it via `aibot_send_msg` with the appropriate
+    /// WeCom `msgtype` (`image` or `file`).
+    async fn send_attachment(&self, scope: &str, attachment: &MediaAttachment) -> Result<()> {
+        let (chat_type, chatid) = parse_scope(scope)?;
+        if chat_type == 3 {
+            anyhow::bail!(
+                "WeCom external-scope attachments are not supported by the current HTTP external message path: {scope}"
+            );
+        }
+
+        // Upload via WeCom media/upload CGI
+        let upload_url = format!(
+            "https://qyapi.weixin.qq.com/cgi-bin/media/upload?access_token={token}&type={media_type}",
+            token = self.resolve_access_token().await?,
+            media_type = match attachment.kind() {
+                zeroclaw_api::media::MediaKind::Image => "image",
+                zeroclaw_api::media::MediaKind::Audio => "voice",
+                zeroclaw_api::media::MediaKind::Video => "video",
+                zeroclaw_api::media::MediaKind::Unknown => "file",
+            }
+        );
+
+        // Part::mime_str returns Result<Part>; apply ? before adding to the form.
+        let part = reqwest::multipart::Part::bytes(attachment.data.clone())
+            .file_name(attachment.file_name.clone())
+            .mime_str(
+                attachment
+                    .mime_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+            )?;
+        let form = reqwest::multipart::Form::new().part("media", part);
+
+        let resp = self
+            .client
+            .post(&upload_url)
+            .multipart(form)
+            .send()
+            .await
+            .with_context(|| format!("media upload failed: {}", attachment.file_name))?;
+
+        #[derive(serde::Deserialize)]
+        struct UploadResp {
+            #[serde(rename = "media_id")]
+            media_id: Option<String>,
+            errmsg: Option<String>,
+            errcode: Option<i64>,
+        }
+
+        let upload: UploadResp = parse_wecom_json_response(resp, "media upload").await?;
+        let errcode = upload
+            .errcode
+            .unwrap_or_else(|| if upload.media_id.is_some() { 0 } else { -1 });
+        if errcode != 0 {
+            anyhow::bail!(
+                "WeCom media upload API error (errcode={}): {:?}",
+                errcode,
+                upload.errmsg
+            );
+        }
+
+        let media_id = upload.media_id.with_context(|| {
+            format!(
+                "WeCom upload response missing media_id: {:?}",
+                upload.errmsg
+            )
+        })?;
+
+        // Dispatch the actual message via aibot_send_msg
+        let msgtype = match attachment.kind() {
+            zeroclaw_api::media::MediaKind::Image => "image",
+            zeroclaw_api::media::MediaKind::Audio => "voice",
+            zeroclaw_api::media::MediaKind::Video => "video",
+            zeroclaw_api::media::MediaKind::Unknown => "file",
+        };
+
+        let (frame, req_id) = build_attachment_send_command(chat_type, chatid, msgtype, &media_id);
+
+        self.ws_send_frame_and_wait_for_response(frame, &req_id, "aibot_send_msg")
+            .await?;
+
+        wecom_log_info!(
+            "WeCom attachment sent msgtype={} file={} scope={}",
+            msgtype,
+            attachment.file_name,
+            scope
+        );
+
+        Ok(())
+    }
+
+    /// Resolve the current access token for the bot's credentials.
+    async fn resolve_access_token(&self) -> Result<String> {
+        if let Some(token) = self.fresh_cached_access_token(Instant::now()) {
+            return Ok(token);
+        }
+
+        let cached = match self.fetch_access_token().await {
+            Ok(cached) => cached,
+            Err(err) => return self.access_token_after_refresh_error(err),
+        };
+        let access_token = cached.token.clone();
+        *self.access_token_cache.lock() = Some(cached);
+
+        Ok(access_token)
+    }
+
+    fn fresh_cached_access_token(&self, now: Instant) -> Option<String> {
+        self.access_token_cache
+            .lock()
+            .as_ref()
+            .filter(|cached| cached.is_fresh(now))
+            .map(|cached| cached.token.clone())
+    }
+
+    fn access_token_after_refresh_error(&self, err: anyhow::Error) -> Result<String> {
+        self.fresh_cached_access_token(Instant::now()).ok_or(err)
+    }
+
+    async fn fetch_access_token(&self) -> Result<CachedAccessToken> {
+        // TODO(review): Confirm that channel bot_id/secret are the qyapi
+        // corpid/corpsecret values for gettoken before changing credential wiring.
+        #[derive(serde::Deserialize)]
+        struct TokenResp {
+            #[serde(rename = "access_token")]
+            access_token: Option<String>,
+            expires_in: Option<u64>,
+            errcode: Option<i64>,
+            errmsg: Option<String>,
+        }
+
+        let url = format!(
+            "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid={}&corpsecret={}",
+            self.bot_id, self.secret,
+        );
+
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| "failed to fetch WeCom access token")?;
+
+        let token: TokenResp = parse_wecom_json_response(resp, "gettoken").await?;
+        let errcode = token
+            .errcode
+            .unwrap_or_else(|| if token.access_token.is_some() { 0 } else { -1 });
+        if errcode != 0 {
+            anyhow::bail!(
+                "WeCom gettoken API error (errcode={}): {:?}",
+                errcode,
+                token.errmsg
+            );
+        }
+
+        let access_token = token.access_token.with_context(|| {
+            format!(
+                "WeCom gettoken response missing access_token: {:?}",
+                token.errmsg
+            )
+        })?;
+        let expires_in = token
+            .expires_in
+            .unwrap_or(WECOM_ACCESS_TOKEN_DEFAULT_EXPIRES_SECS);
+        Ok(CachedAccessToken {
+            token: access_token,
+            expires_at: Instant::now() + Duration::from_secs(expires_in),
+        })
+    }
+}
 
 impl ::zeroclaw_api::attribution::Attributable for WeComWsChannel {
     fn role(&self) -> ::zeroclaw_api::attribution::Role {
@@ -1447,6 +1634,81 @@ impl ::zeroclaw_api::attribution::Attributable for WeComWsChannel {
     }
 }
 
+impl WeComWsChannel {
+    /// Send a proactive message to an external user via the WeCom
+    /// `agent/send_message` HTTP API (chat_type=3).
+    ///
+    /// The `scope` must have the `external--` prefix, e.g. `external--zhangsan@example.com`.
+    /// This path is used for outbound-initiated (proactive) messages to external contacts,
+    /// which require the application to have external contact permissions and cannot be
+    /// sent over the WebSocket `aibot_send_msg` channel.
+    async fn send_external_user_message(&self, scope: &str, content: &str) -> Result<()> {
+        let external_user_id = scope
+            .strip_prefix("external--")
+            .with_context(|| format!("invalid external scope: {scope}"))?;
+
+        let token = self.resolve_access_token().await?;
+
+        // WeCom application message API — sends a text message to an external user.
+        // The agentid (bot_id) and external_userid identify the sender application and
+        // the target external contact respectively.
+        #[derive(serde::Serialize)]
+        struct AgentMsgBody<'a> {
+            #[serde(rename = "touser")]
+            touser: &'a str,
+            #[serde(rename = "agentid")]
+            agentid: &'a str,
+            #[serde(rename = "msgtype")]
+            msgtype: &'a str,
+            #[serde(rename = "text")]
+            text: &'a serde_json::Value,
+        }
+
+        let body = AgentMsgBody {
+            touser: external_user_id,
+            agentid: &self.bot_id,
+            msgtype: "text",
+            text: &serde_json::json!({ "content": content }),
+        };
+
+        let url = format!(
+            "https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={token}",
+            token = token
+        );
+
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| "WeCom external message send failed")?;
+
+        #[derive(serde::Deserialize)]
+        struct ApiResp {
+            errcode: Option<i64>,
+            errmsg: Option<String>,
+        }
+
+        let result: ApiResp = parse_wecom_json_response(resp, "external message send").await?;
+        let errcode = result.errcode.unwrap_or(-1);
+        if errcode != 0 {
+            anyhow::bail!(
+                "WeCom external message API error (errcode={}): {:?}",
+                errcode,
+                result.errmsg
+            );
+        }
+
+        wecom_log_info!(
+            "WeCom external proactive message sent to={} len={}",
+            external_user_id,
+            content.len()
+        );
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Channel for WeComWsChannel {
     fn name(&self) -> &str {
@@ -1454,6 +1716,18 @@ impl Channel for WeComWsChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> Result<()> {
+        if message.recipient.starts_with("external--") {
+            if !message.attachments.is_empty() {
+                anyhow::bail!(
+                    "WeCom external-scope attachments are not supported by the current HTTP external message path: {}",
+                    message.recipient
+                );
+            }
+            return self
+                .send_external_user_message(&message.recipient, &message.content)
+                .await;
+        }
+
         if let Some(req_id) = message
             .thread_ts
             .as_deref()
@@ -1474,11 +1748,23 @@ impl Channel for WeComWsChannel {
                     .await?;
             }
 
+            // Send attachments after streaming response
+            for attachment in &message.attachments {
+                self.send_attachment(&message.recipient, attachment).await?;
+            }
+
             return Ok(());
         }
 
         self.send_markdown_chunks_to_scope(&message.recipient, &message.content)
-            .await
+            .await?;
+
+        // Send attachments after text content
+        for attachment in &message.attachments {
+            self.send_attachment(&message.recipient, attachment).await?;
+        }
+
+        Ok(())
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
@@ -2072,6 +2358,24 @@ fn image_file_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
+async fn parse_wecom_json_response<T>(resp: reqwest::Response, api_name: &str) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|err| format!("<failed to read response body: {err}>"));
+        anyhow::bail!("WeCom {api_name} HTTP error (status={status}): {body}");
+    }
+
+    resp.json()
+        .await
+        .with_context(|| format!("failed to parse WeCom {api_name} response"))
+}
+
 /// Parse scope string into (chat_type, chatid) for aibot_send_msg.
 /// `user--{userid}` → (1, userid), `group--{chatid}` → (2, chatid)
 fn parse_scope(scope: &str) -> Result<(u32, &str)> {
@@ -2079,9 +2383,51 @@ fn parse_scope(scope: &str) -> Result<(u32, &str)> {
         Ok((1, userid))
     } else if let Some(chatid) = scope.strip_prefix("group--") {
         Ok((2, chatid))
+    } else if let Some(external_user_id) = scope.strip_prefix("external--") {
+        // Proactive messaging to external users via WeCom application message API.
+        // chat_type 3 is "external" — sends a WeCom application message to an
+        // external user (requires the application to have external contact permissions).
+        Ok((3, external_user_id))
     } else {
         anyhow::bail!("WeCom: invalid scope format: {scope}")
     }
+}
+
+fn build_attachment_send_command(
+    chat_type: u32,
+    chatid: &str,
+    msgtype: &str,
+    media_id: &str,
+) -> (Value, String) {
+    let req_id = random_ascii_token(16);
+    (
+        build_attachment_send_frame(chat_type, chatid, msgtype, media_id, &req_id),
+        req_id,
+    )
+}
+
+fn build_attachment_send_frame(
+    chat_type: u32,
+    chatid: &str,
+    msgtype: &str,
+    media_id: &str,
+    req_id: &str,
+) -> Value {
+    // serde_json::json! only accepts literal keys; the payload nests the media
+    // object under a key named after the msgtype, so build the body first and
+    // insert that dynamic key separately.
+    let mut body = serde_json::json!({
+        "chatid": chatid,
+        "chat_type": chat_type,
+        "msgtype": msgtype,
+    });
+    body[msgtype] = serde_json::json!({ "media_id": media_id });
+
+    serde_json::json!({
+        "cmd": "aibot_send_msg",
+        "headers": { "req_id": req_id },
+        "body": body
+    })
 }
 
 fn summarize_attachment_url_for_log(url: &str) -> String {
@@ -2887,6 +3233,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_scope_external() {
+        assert_eq!(
+            parse_scope("external--zhangsan@example.com").unwrap(),
+            (3, "zhangsan@example.com")
+        );
+        assert_eq!(
+            parse_scope("external--lisi@external.com").unwrap(),
+            (3, "lisi@external.com")
+        );
+    }
+
+    #[test]
     fn clear_session_bare_commands() {
         assert!(is_clear_session_command("/clear"));
         assert!(is_clear_session_command("/new"));
@@ -2958,6 +3316,111 @@ mod tests {
         assert!(parse_scope("invalid_scope").is_err());
     }
 
+    #[test]
+    fn attachment_send_command_threads_req_id_into_frame() {
+        let (frame, waiter_req_id) =
+            build_attachment_send_command(1, "zeroclaw_user", "file", "media-123");
+        let frame_req_id = frame
+            .pointer("/headers/req_id")
+            .and_then(Value::as_str)
+            .expect("attachment send frame should include req_id");
+
+        assert_eq!(frame_req_id, waiter_req_id);
+        assert_eq!(frame_req_id.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn send_attachment_rejects_external_scope_before_upload() {
+        let channel = WeComWsChannel::new(&test_wecom_ws_config(), Path::new("/tmp")).unwrap();
+
+        let err = channel
+            .send_attachment("external--zhangsan@example.com", &test_media_attachment())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("external-scope attachments"));
+        assert!(err.contains("not supported"));
+    }
+
+    #[tokio::test]
+    async fn send_external_message_with_attachment_returns_clear_error() {
+        let channel = WeComWsChannel::new(&test_wecom_ws_config(), Path::new("/tmp")).unwrap();
+        let message = SendMessage::new("hello", "external--zhangsan@example.com")
+            .with_attachments(vec![test_media_attachment()]);
+
+        let err = channel.send(&message).await.unwrap_err().to_string();
+
+        assert!(err.contains("external-scope attachments"));
+        assert!(err.contains("not supported"));
+    }
+
+    #[tokio::test]
+    async fn wecom_json_response_reports_http_status_and_body() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/gettoken"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_string(r#"{"errcode":45009,"errmsg":"api freq out of limit"}"#),
+            )
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .get(format!("{}/gettoken", server.uri()))
+            .send()
+            .await
+            .unwrap();
+
+        let err = parse_wecom_json_response::<serde_json::Value>(resp, "gettoken")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("WeCom gettoken HTTP error"));
+        assert!(err.contains("429"));
+        assert!(err.contains("api freq out of limit"));
+    }
+
+    #[test]
+    fn access_token_refresh_failure_uses_concurrently_populated_cache() {
+        let channel = WeComWsChannel::new(&test_wecom_ws_config(), Path::new("/tmp")).unwrap();
+        assert!(channel.fresh_cached_access_token(Instant::now()).is_none());
+
+        *channel.access_token_cache.lock() = Some(CachedAccessToken {
+            token: "cached-token".to_string(),
+            expires_at: Instant::now()
+                + Duration::from_secs(WECOM_ACCESS_TOKEN_REFRESH_SKEW_SECS + 60),
+        });
+
+        let token = channel
+            .access_token_after_refresh_error(anyhow::Error::msg("rate limited"))
+            .unwrap();
+
+        assert_eq!(token, "cached-token");
+    }
+
+    #[test]
+    fn access_token_refresh_failure_propagates_when_cache_is_expired() {
+        let channel = WeComWsChannel::new(&test_wecom_ws_config(), Path::new("/tmp")).unwrap();
+        *channel.access_token_cache.lock() = Some(CachedAccessToken {
+            token: "expired-token".to_string(),
+            expires_at: Instant::now()
+                + Duration::from_secs(WECOM_ACCESS_TOKEN_REFRESH_SKEW_SECS - 1),
+        });
+
+        let err = channel
+            .access_token_after_refresh_error(anyhow::Error::msg("rate limited"))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(err, "rate limited");
+    }
+
     fn test_inbound(chat_type: &str, chat_id: Option<&str>, sender_userid: &str) -> ParsedInbound {
         ParsedInbound {
             msg_id: "msg-1".to_string(),
@@ -2974,6 +3437,14 @@ mod tests {
                 "from": { "userid": sender_userid },
                 "text": { "content": "@bot hello" }
             }),
+        }
+    }
+
+    fn test_media_attachment() -> MediaAttachment {
+        MediaAttachment {
+            file_name: "attachment.txt".to_string(),
+            data: b"hello".to_vec(),
+            mime_type: Some("text/plain".to_string()),
         }
     }
 
