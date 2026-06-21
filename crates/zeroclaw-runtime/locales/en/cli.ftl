@@ -941,6 +941,8 @@ cli-onboard-setup-action-model = Change model
 cli-onboard-setup-action-cancel = Cancel
 cli-onboard-setup-back-hint = Press Esc to go back a step.
 cli-onboard-setup-model-back-hint = Press Esc to go back, or leave blank to go back a step.
+cli-onboard-preflight-ok = Provider {$provider} authenticated.
+cli-onboard-preflight-auth = Provider {$provider} did not authenticate: {$detail}
 
 # --- onboard: greeting + agent handoff ---
 cli-onboard-greeting = Hi! I help you set up and run ZeroClaw. Try `setup` to create an agent, `status` to see what's configured, or `help` for everything I can do.

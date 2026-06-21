@@ -161,6 +161,7 @@ pub async fn run(
     config: &mut Config,
     model_provider: SelectorChoice<ModelProviderChoice>,
 ) -> Result<Outcome> {
+    let provider_ref = provider_ref_of(&model_provider);
     if !config.agents.contains_key(ALIAS) {
         if let Err(err) = instantiate(config, model_provider).await {
             println!(
@@ -173,6 +174,15 @@ pub async fn run(
             );
             return Ok(plain());
         }
+    }
+
+    // Verify the configured credentials actually authenticate before handing the
+    // user to Zerona's live session. A bad key, an unfunded account, or the
+    // wrong endpoint (e.g. an OpenCode Zen url with a Go-only balance) otherwise
+    // only surfaces as a 401 deep inside Zerona's first turn, where it reads as
+    // a mysterious failure rather than a fixable setup problem.
+    if let Some(reference) = provider_ref {
+        preflight_provider(config, &reference).await;
     }
 
     println!(
@@ -195,6 +205,51 @@ pub async fn run(
     );
     launch().await?;
     Ok(plain())
+}
+
+/// The provider ref to preflight: an existing alias as-is, or the
+/// `family.alias` a fresh choice will create.
+fn provider_ref_of(choice: &SelectorChoice<ModelProviderChoice>) -> Option<String> {
+    match choice {
+        SelectorChoice::Existing(reference) => Some(reference.clone()),
+        SelectorChoice::Fresh(c) => Some(format!("{}.{}", c.provider_type, c.alias)),
+    }
+}
+
+/// Probe the just-configured provider and print a colored verdict. Auth/access
+/// failures (bad key, unfunded account, wrong endpoint) are surfaced as a
+/// warning with the upstream message but never block: the user may still want
+/// Zerona to help them fix the config.
+async fn preflight_provider(config: &Config, provider_ref: &str) {
+    use zeroclaw_runtime::doctor::{ModelProbeOutcome, probe_provider_health};
+
+    let health = probe_provider_health(config, provider_ref).await;
+    match health.outcome {
+        ModelProbeOutcome::Ok => {
+            println!(
+                "{}",
+                console::style(crate::ta(
+                    "cli-onboard-preflight-ok",
+                    &[("provider", provider_ref)],
+                    "Provider {$provider} authenticated.",
+                ))
+                .green()
+            );
+        }
+        ModelProbeOutcome::AuthOrAccess | ModelProbeOutcome::Error => {
+            let detail = health.detail.unwrap_or_default();
+            println!(
+                "{}",
+                console::style(crate::ta(
+                    "cli-onboard-preflight-auth",
+                    &[("provider", provider_ref), ("detail", &detail)],
+                    "Provider {$provider} did not authenticate: {$detail}",
+                ))
+                .yellow()
+            );
+        }
+        ModelProbeOutcome::Skipped => {}
+    }
 }
 
 /// Create the provider + the locked-down `setup_assistant` agent + her persona.
