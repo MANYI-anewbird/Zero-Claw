@@ -217,11 +217,84 @@ pub async fn run(config: &Config) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModelProbeOutcome {
+pub enum ModelProbeOutcome {
     Ok,
     Skipped,
     AuthOrAccess,
     Error,
+}
+
+/// Live health of one configured provider: the classified outcome plus the
+/// underlying error text when the probe did not succeed. Surfaces (onboarding,
+/// RPC) consume this to give an in-flow verdict instead of re-implementing the
+/// 401/balance/quota string matching the doctor module already owns.
+#[derive(Debug, Clone)]
+pub struct ProviderHealth {
+    pub provider_ref: String,
+    pub outcome: ModelProbeOutcome,
+    pub detail: Option<String>,
+}
+
+/// Probe one provider's live credentials and classify the result. Uses a
+/// minimal chat completion against the provider's configured model rather than a
+/// catalog fetch: a `/models` listing often succeeds on an unfunded or
+/// wrong-endpoint account, while a real completion is what surfaces `401`,
+/// `insufficient balance`, and quota rejections. This is the single primitive
+/// `doctor`, onboarding, and any RPC caller share so the auth/access taxonomy
+/// stays canonical.
+pub async fn probe_provider_health(config: &Config, provider_ref: &str) -> ProviderHealth {
+    let model = configured_model_for_ref(config, provider_ref);
+    let Some(model) = model else {
+        return ProviderHealth {
+            provider_ref: provider_ref.to_string(),
+            outcome: ModelProbeOutcome::Skipped,
+            detail: None,
+        };
+    };
+
+    let provider = match create_doctor_model_provider(config, provider_ref) {
+        Ok(p) => p,
+        Err(err) => {
+            let text = format_error_chain(&err);
+            let outcome = classify_model_probe_error(&text);
+            return ProviderHealth {
+                provider_ref: provider_ref.to_string(),
+                outcome,
+                detail: Some(text),
+            };
+        }
+    };
+
+    match zeroclaw_providers::ProviderDispatch::from_ref(&*provider)
+        .simple_chat("ping", &model, Some(0.0))
+        .await
+    {
+        Ok(_) => ProviderHealth {
+            provider_ref: provider_ref.to_string(),
+            outcome: ModelProbeOutcome::Ok,
+            detail: None,
+        },
+        Err(err) => {
+            let text = format_error_chain(&err);
+            ProviderHealth {
+                provider_ref: provider_ref.to_string(),
+                outcome: classify_model_probe_error(&text),
+                detail: Some(text),
+            }
+        }
+    }
+}
+
+/// The model id configured for a `family.alias` (or bare family) provider ref.
+fn configured_model_for_ref(config: &Config, provider_ref: &str) -> Option<String> {
+    let (family, alias) = provider_ref
+        .split_once('.')
+        .unwrap_or((provider_ref, "default"));
+    config
+        .providers
+        .models
+        .find(family, alias)
+        .and_then(|entry| entry.model.clone())
 }
 
 fn model_probe_status_label(outcome: ModelProbeOutcome) -> &'static str {
@@ -1927,5 +2000,43 @@ mod tests {
         assert_eq!(agent_messages.len(), 2);
         assert!(agent_messages[0].contains("agent \"alpha\""));
         assert!(agent_messages[1].contains("agent \"zeta\""));
+    }
+
+    #[test]
+    fn configured_model_for_ref_resolves_dotted_and_bare() {
+        let mut config = Config::default();
+        config
+            .providers
+            .models
+            .ensure("opencode", "default")
+            .expect("opencode slot");
+        config
+            .set_prop("providers.models.opencode.default.model", "mimo-v2.5")
+            .unwrap();
+
+        assert_eq!(
+            configured_model_for_ref(&config, "opencode.default").as_deref(),
+            Some("mimo-v2.5")
+        );
+        assert_eq!(
+            configured_model_for_ref(&config, "opencode").as_deref(),
+            Some("mimo-v2.5")
+        );
+        assert!(configured_model_for_ref(&config, "missing.alias").is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_skips_when_no_model_configured() {
+        let mut config = Config::default();
+        config
+            .providers
+            .models
+            .ensure("opencode", "default")
+            .expect("opencode slot");
+        // No model set: the chat probe has nothing to call, so it must skip
+        // rather than fabricate a failure.
+        let health = probe_provider_health(&config, "opencode.default").await;
+        assert_eq!(health.outcome, ModelProbeOutcome::Skipped);
+        assert!(health.detail.is_none());
     }
 }
