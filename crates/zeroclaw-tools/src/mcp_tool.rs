@@ -1,7 +1,7 @@
 //! Wraps a discovered MCP tool as a zeroclaw [`Tool`] so it is dispatched
 //! through the existing tool registry and agent loop without modification.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 
@@ -13,6 +13,10 @@ use zeroclaw_api::tool::{Tool, ToolResult};
 ///
 /// The `prefixed_name` (e.g. `filesystem__read_file`) is what the agent loop
 /// sees. The registry knows how to route it to the correct server.
+///
+/// Uses `Weak<McpRegistry>` so the registry can be dropped and stdio child
+/// processes reaped (via `kill_on_drop`) when the agent run ends, even if
+/// wrappers are still alive in skill-elevation or other transient handles.
 pub struct McpToolWrapper {
     /// Prefixed name: `<server_name>__<tool_name>`.
     prefixed_name: String,
@@ -21,8 +25,10 @@ pub struct McpToolWrapper {
     description: String,
     /// JSON schema for the tool's input parameters.
     input_schema: serde_json::Value,
-    /// Shared registry — used to dispatch actual tool calls.
-    registry: Arc<McpRegistry>,
+    /// Shared registry (weak reference) — used to dispatch actual tool calls.
+    /// Upgraded to Arc at call time so the registry can be dropped when all
+    /// agent runs end, allowing stdio child processes to be reaped.
+    registry: Weak<McpRegistry>,
 }
 
 impl McpToolWrapper {
@@ -32,7 +38,7 @@ impl McpToolWrapper {
             prefixed_name,
             description,
             input_schema: def.input_schema,
-            registry,
+            registry: Arc::downgrade(&registry),
         }
     }
 }
@@ -64,7 +70,20 @@ impl Tool for McpToolWrapper {
             }
             other => other,
         };
-        match self.registry.call_tool(&self.prefixed_name, args).await {
+        let registry = match self.registry.upgrade() {
+            Some(r) => r,
+            None => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!(
+                        "MCP registry dropped; cannot call tool `{}`",
+                        self.prefixed_name
+                    )),
+                });
+            }
+        };
+        match registry.call_tool(&self.prefixed_name, args).await {
             Ok(output) => Ok(ToolResult {
                 success: true,
                 output,
@@ -159,11 +178,17 @@ mod tests {
         // rather than propagating an Err (non-fatal by design).
         let registry = empty_registry().await;
         let def = make_def("ghost", Some("Ghost tool"), json!({}));
-        let wrapper = McpToolWrapper::new("nowhere__ghost".to_string(), def, registry);
+        // Keep a strong `Arc` alive across the call: the wrapper now holds only a
+        // `Weak`, mirroring the agent runtime that owns the registry while its
+        // tools execute. Without this the registry would drop before `execute()`
+        // and the `Weak` would fail to upgrade (yielding a "registry dropped"
+        // error instead of the expected unknown-tool error).
+        let wrapper = McpToolWrapper::new("nowhere__ghost".to_string(), def, registry.clone());
         let result = wrapper
             .execute(json!({}))
             .await
             .expect("execute should be non-fatal");
+        drop(registry);
         assert!(!result.success);
         let err_msg = result.error.expect("error message should be present");
         assert!(
@@ -171,6 +196,52 @@ mod tests {
             "unexpected error: {err_msg}"
         );
         assert!(result.output.is_empty());
+    }
+
+    #[tokio::test]
+    async fn eager_wrapper_dispatches_while_run_owner_holds_registry() {
+        // Eager-path lifetime contract (#5903 / #8023): the wrapper holds only a
+        // `Weak`, so the agent run must keep one strong `Arc<McpRegistry>` alive
+        // (now stored on `Agent`, dropped in `Agent::drop`). While that owner
+        // lives, the wrapper upgrades and dispatches; once it drops, the wrapper
+        // fails gracefully and the registry (and its kill_on_drop stdio children)
+        // can be reaped. This is the scenario the unknown-tool test does not
+        // cover and that a `Weak`-only wrapper regressed.
+        let run_owner = empty_registry().await; // the strong Arc the agent holds
+        let def = make_def("ghost", Some("Ghost tool"), json!({}));
+        // Built as the eager path does: new() downgrades internally, so the Arc
+        // passed here is consumed and `run_owner` is left as the sole strong
+        // reference — exactly the post-init state.
+        let wrapper =
+            McpToolWrapper::new("nowhere__ghost".to_string(), def, Arc::clone(&run_owner));
+
+        // Owner alive -> upgrade succeeds -> dispatch reaches the registry and
+        // returns the genuine unknown-tool error, NOT "registry dropped".
+        let ok = wrapper.execute(json!({})).await.expect("execute non-fatal");
+        assert!(!ok.success);
+        assert!(
+            ok.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown MCP tool"),
+            "while the run owner lives the wrapper must dispatch; got: {:?}",
+            ok.error
+        );
+
+        // Drop the run owner (mirrors Agent::drop) -> no strong refs remain ->
+        // the Weak can no longer upgrade -> graceful "registry dropped".
+        drop(run_owner);
+        let after = wrapper.execute(json!({})).await.expect("execute non-fatal");
+        assert!(!after.success);
+        assert!(
+            after
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("registry dropped"),
+            "after the run owner drops the wrapper must fail gracefully; got: {:?}",
+            after.error
+        );
     }
 
     #[tokio::test]
