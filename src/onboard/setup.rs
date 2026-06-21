@@ -19,6 +19,7 @@ use zeroclaw_config::schema::Config;
 use zeroclaw_runtime::quickstart::model_catalog;
 
 use super::execute::Outcome;
+use super::theme::prompt_theme;
 use std::collections::HashMap;
 
 /// Bound on the model-catalog lookup so a slow/offline fetch never stalls setup.
@@ -58,23 +59,51 @@ pub async fn run(config: &mut Config) -> Result<Outcome> {
     super::setup_assistant::run(config, model_provider).await
 }
 
-/// Fresh-install collection: pick provider → key → model, then loop on an
-/// editable review until apply or cancel.
+/// Fresh-install collection: a small step machine that walks
+/// provider → key → model with backtracking (Esc at a step returns to the
+/// previous one instead of aborting the whole flow), then converges on the
+/// editable review loop. Testers hit a dead end after a bad key paste: the
+/// linear forward path had no way back to the key step, so Esc dumped them out
+/// of setup entirely. Each step now reports [`Nav`] so back-stepping is cheap.
 async fn collect_fresh() -> Result<Option<SelectorChoice<ModelProviderChoice>>> {
-    let Some((mut provider_type, mut local)) = pick_provider()? else {
-        return Ok(None);
-    };
-    let mut key = if local {
-        None
-    } else {
-        match prompt_key(&provider_type)? {
-            Some(k) => Some(k),
-            None => return Ok(None),
-        }
-    };
-    let Some(mut model) = pick_model(&provider_type).await? else {
-        return Ok(None);
-    };
+    let mut provider_type = String::new();
+    let mut local = false;
+    let mut key: Option<String> = None;
+    let mut model = String::new();
+
+    let mut step = Step::Provider;
+    loop {
+        step = match step {
+            Step::Provider => match pick_provider()? {
+                Nav::Advance((pt, lo)) => {
+                    provider_type = pt;
+                    local = lo;
+                    if local {
+                        key = None;
+                    }
+                    Step::after_provider(local)
+                }
+                // Nowhere to back up to from the first step, so Esc cancels.
+                Nav::Back => return Ok(None),
+            },
+            Step::Key => match prompt_key(&provider_type)? {
+                Nav::Advance(k) => {
+                    key = Some(k);
+                    Step::Model
+                }
+                Nav::Back => Step::Provider,
+            },
+            Step::Model => match pick_model(&provider_type).await? {
+                Nav::Advance(m) => {
+                    model = m;
+                    Step::Review
+                }
+                // Back from model returns to key (or provider for local families).
+                Nav::Back => Step::back_from_model(local),
+            },
+            Step::Review => break,
+        };
+    }
 
     loop {
         print_review(&provider_type, local, key.as_deref(), &model);
@@ -93,31 +122,65 @@ async fn collect_fresh() -> Result<Option<SelectorChoice<ModelProviderChoice>>> 
             }
             ReviewAction::Cancel => return Ok(None),
             ReviewAction::Provider => {
-                if let Some((pt, lo)) = pick_provider()? {
+                if let Nav::Advance((pt, lo)) = pick_provider()? {
                     provider_type = pt;
                     local = lo;
                     key = if local {
                         None
                     } else {
-                        prompt_key(&provider_type)?.or(key)
+                        match prompt_key(&provider_type)? {
+                            Nav::Advance(k) => Some(k),
+                            Nav::Back => key,
+                        }
                     };
-                    if let Some(m) = pick_model(&provider_type).await? {
+                    if let Nav::Advance(m) = pick_model(&provider_type).await? {
                         model = m;
                     }
                 }
             }
             ReviewAction::Key => {
-                if let Some(k) = prompt_key(&provider_type)? {
+                if let Nav::Advance(k) = prompt_key(&provider_type)? {
                     key = Some(k);
                 }
             }
             ReviewAction::Model => {
-                if let Some(m) = pick_model(&provider_type).await? {
+                if let Nav::Advance(m) = pick_model(&provider_type).await? {
                     model = m;
                 }
             }
         }
     }
+}
+
+/// One stage of the fresh-collection step machine.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Provider,
+    Key,
+    Model,
+    Review,
+}
+
+impl Step {
+    /// Where the key step lands after a provider pick: a keyless local family
+    /// skips straight to the model step.
+    fn after_provider(local: bool) -> Step {
+        if local { Step::Model } else { Step::Key }
+    }
+
+    /// Where a Back from the model step lands: the key step for keyed families,
+    /// or the provider step for keyless local ones (which never saw a key step).
+    fn back_from_model(local: bool) -> Step {
+        if local { Step::Provider } else { Step::Key }
+    }
+}
+
+/// A step's outcome: move forward with a value, or step back. Esc is always
+/// "back" here; explicit cancel happens from the review menu, and an Esc at the
+/// first step (provider) is treated as cancel by the caller.
+enum Nav<T> {
+    Advance(T),
+    Back,
 }
 
 /// One review action chosen from the menu.
@@ -174,7 +237,7 @@ fn review_action(local: bool) -> Result<ReviewAction> {
     actions.push(ReviewAction::Cancel);
     labels.push(crate::t("cli-onboard-setup-action-cancel", "Cancel"));
 
-    let pick = Select::new()
+    let pick = Select::with_theme(prompt_theme())
         .with_prompt(crate::t("cli-onboard-setup-action-prompt", "What next?"))
         .items(&labels)
         .default(0)
@@ -219,8 +282,9 @@ fn is_local_family(family: &str) -> bool {
         .is_some_and(|p| p.local)
 }
 
-/// Provider picker. Returns `(canonical_name, is_local)`, or `None` if aborted.
-fn pick_provider() -> Result<Option<(String, bool)>> {
+/// Provider picker. Esc reports [`Nav::Back`] (the caller treats it as cancel
+/// since the provider step is first).
+fn pick_provider() -> Result<Nav<(String, bool)>> {
     let providers = zeroclaw_providers::list_model_providers();
     let labels: Vec<String> = providers
         .iter()
@@ -236,7 +300,7 @@ fn pick_provider() -> Result<Option<(String, bool)>> {
             }
         })
         .collect();
-    let Some(i) = FuzzySelect::new()
+    let Some(i) = FuzzySelect::with_theme(prompt_theme())
         .with_prompt(crate::t(
             "cli-onboard-setup-provider-prompt",
             "Choose a model provider",
@@ -246,14 +310,26 @@ fn pick_provider() -> Result<Option<(String, bool)>> {
         .max_length(12)
         .interact_opt()?
     else {
-        return Ok(None);
+        return Ok(Nav::Back);
     };
-    Ok(Some((providers[i].name.to_string(), providers[i].local)))
+    Ok(Nav::Advance((
+        providers[i].name.to_string(),
+        providers[i].local,
+    )))
 }
 
-/// Masked API-key prompt. `None` only on abort; empty entry is `Some("")`.
-fn prompt_key(provider: &str) -> Result<Option<String>> {
-    match Password::new()
+/// Masked API-key prompt. Esc reports [`Nav::Back`]; an empty entry advances as
+/// `Some("")` so a deliberately keyless entry still moves forward.
+fn prompt_key(provider: &str) -> Result<Nav<String>> {
+    println!(
+        "{}",
+        console::style(crate::t(
+            "cli-onboard-setup-back-hint",
+            "Press Esc to go back a step."
+        ))
+        .dim()
+    );
+    match Password::with_theme(prompt_theme())
         .with_prompt(crate::ta(
             "cli-onboard-setup-key-prompt",
             &[("provider", provider)],
@@ -262,14 +338,15 @@ fn prompt_key(provider: &str) -> Result<Option<String>> {
         .allow_empty_password(true)
         .interact()
     {
-        Ok(key) => Ok(Some(key)),
-        Err(_) => Ok(None),
+        Ok(key) => Ok(Nav::Advance(key)),
+        Err(_) => Ok(Nav::Back),
     }
 }
 
 /// Model picker. Offers the provider's catalog (default = newest via the
-/// chat-rank sort); falls back to free-text when no catalog is available.
-async fn pick_model(provider: &str) -> Result<Option<String>> {
+/// chat-rank sort); falls back to free-text when no catalog is available. Esc
+/// (catalog) or an empty free-text submit reports [`Nav::Back`].
+async fn pick_model(provider: &str) -> Result<Nav<String>> {
     let ids = match tokio::time::timeout(CATALOG_TIMEOUT, model_catalog(provider)).await {
         Ok((ids, _, _)) => {
             zeroclaw_providers::catalog::sort_model_catalog_for_chat(provider, ids.clone())
@@ -279,23 +356,44 @@ async fn pick_model(provider: &str) -> Result<Option<String>> {
     };
 
     if ids.is_empty() {
-        let model: String = Input::new()
+        println!(
+            "{}",
+            console::style(crate::t(
+                "cli-onboard-setup-model-back-hint",
+                "Press Esc to go back, or leave blank to go back a step.",
+            ))
+            .dim()
+        );
+        let model: String = Input::with_theme(prompt_theme())
             .with_prompt(crate::t("cli-onboard-setup-model-input", "Model id"))
-            .allow_empty(false)
+            .allow_empty(true)
             .interact_text()?;
-        return Ok(Some(model));
+        // No catalog means no Esc affordance from a Select; an empty submit is
+        // the back signal so a free-text step is still escapable.
+        if model.trim().is_empty() {
+            return Ok(Nav::Back);
+        }
+        return Ok(Nav::Advance(model));
     }
 
-    let Some(i) = FuzzySelect::new()
+    println!(
+        "{}",
+        console::style(crate::t(
+            "cli-onboard-setup-back-hint",
+            "Press Esc to go back a step."
+        ))
+        .dim()
+    );
+    let Some(i) = FuzzySelect::with_theme(prompt_theme())
         .with_prompt(crate::t("cli-onboard-setup-model-prompt", "Choose a model"))
         .items(&ids)
         .default(0)
         .max_length(12)
         .interact_opt()?
     else {
-        return Ok(None);
+        return Ok(Nav::Back);
     };
-    Ok(Some(ids[i].clone()))
+    Ok(Nav::Advance(ids[i].clone()))
 }
 
 fn plain() -> Outcome {
@@ -308,4 +406,21 @@ fn plain() -> Outcome {
 fn skipped() -> Outcome {
     println!("{}", crate::t("cli-onboard-skipped", "Skipped."));
     plain()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Step;
+
+    #[test]
+    fn keyed_provider_walks_through_key_step() {
+        assert_eq!(Step::after_provider(false), Step::Key);
+        assert_eq!(Step::back_from_model(false), Step::Key);
+    }
+
+    #[test]
+    fn keyless_local_provider_skips_key_step_both_directions() {
+        assert_eq!(Step::after_provider(true), Step::Model);
+        assert_eq!(Step::back_from_model(true), Step::Provider);
+    }
 }
