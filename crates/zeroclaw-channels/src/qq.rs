@@ -81,6 +81,56 @@ fn ensure_https(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn build_media_message_body(
+    file_info: &str,
+    msg_seq: u32,
+    in_reply_to: Option<&str>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "msg_type": 7,
+        "media": {
+            "file_info": file_info,
+        },
+        "msg_seq": msg_seq,
+    });
+
+    // Add refer_msg for passive replies (QQ threading/reply support)
+    if let Some(ref_msg_id) = in_reply_to {
+        body["refer_msg"] = json!({
+            "message_id": ref_msg_id,
+        });
+    }
+
+    body
+}
+
+fn build_markdown_message_body(
+    content: &str,
+    msg_seq: u32,
+    in_reply_to: Option<&str>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "markdown": {
+            "content": content,
+        },
+        "msg_type": 2,
+        "msg_seq": msg_seq,
+    });
+
+    // Add refer_msg for passive replies (QQ threading/reply support)
+    if let Some(ref_msg_id) = in_reply_to {
+        body["refer_msg"] = json!({
+            "message_id": ref_msg_id,
+        });
+    }
+
+    body
+}
+
+fn channel_message_id_from(msg_id: &str) -> String {
+    msg_id.to_string()
+}
+
 /// Check whether a file extension is a natively supported QQ voice format.
 fn is_native_voice_ext(ext: &str) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "wav" | "mp3" | "silk")
@@ -877,20 +927,19 @@ impl QQChannel {
     }
 
     /// Send a media message (msg_type=7) with an already-uploaded file_info.
-    async fn send_media_message(&self, recipient: &str, file_info: &str) -> anyhow::Result<()> {
+    async fn send_media_message(
+        &self,
+        recipient: &str,
+        file_info: &str,
+        in_reply_to: Option<&str>,
+    ) -> anyhow::Result<()> {
         let token = self.get_token().await?;
         let (scope, id) = Self::resolve_recipient(recipient);
 
         let url = format!("{QQ_API_BASE}/v2/{scope}/{id}/messages");
         ensure_https(&url)?;
 
-        let body = json!({
-            "msg_type": 7,
-            "media": {
-                "file_info": file_info,
-            },
-            "msg_seq": next_msg_seq(),
-        });
+        let body = build_media_message_body(file_info, next_msg_seq(), in_reply_to);
 
         let resp = self
             .http_client()
@@ -914,6 +963,7 @@ impl QQChannel {
         &self,
         recipient: &str,
         attachment: &QQMediaAttachment,
+        in_reply_to: Option<&str>,
     ) -> anyhow::Result<()> {
         let target = attachment.target.trim();
 
@@ -934,7 +984,8 @@ impl QQChannel {
                     file_name.as_deref(),
                 )
                 .await?;
-            self.send_media_message(recipient, &file_info).await?;
+            self.send_media_message(recipient, &file_info, in_reply_to)
+                .await?;
         } else {
             // Local file upload
             let path = Path::new(target);
@@ -968,7 +1019,7 @@ impl QQChannel {
                         .with_attrs(::serde_json::json!({"target": target})),
                     "using cached upload for"
                 );
-                self.send_media_message(recipient, &cached_file_info)
+                self.send_media_message(recipient, &cached_file_info, in_reply_to)
                     .await?;
                 return Ok(());
             }
@@ -990,7 +1041,8 @@ impl QQChannel {
                     .await;
             }
 
-            self.send_media_message(recipient, &file_info).await?;
+            self.send_media_message(recipient, &file_info, in_reply_to)
+                .await?;
         }
 
         Ok(())
@@ -1228,20 +1280,19 @@ impl QQChannel {
     }
 
     /// Send a markdown text message (msg_type=2).
-    async fn send_text_markdown(&self, recipient: &str, content: &str) -> anyhow::Result<()> {
+    async fn send_text_markdown(
+        &self,
+        recipient: &str,
+        content: &str,
+        in_reply_to: Option<&str>,
+    ) -> anyhow::Result<()> {
         let token = self.get_token().await?;
         let (scope, id) = Self::resolve_recipient(recipient);
 
         let url = format!("{QQ_API_BASE}/v2/{scope}/{id}/messages");
         ensure_https(&url)?;
 
-        let body = json!({
-            "markdown": {
-                "content": content,
-            },
-            "msg_type": 2,
-            "msg_seq": next_msg_seq(),
-        });
+        let body = build_markdown_message_body(content, next_msg_seq(), in_reply_to);
 
         let resp = self
             .http_client()
@@ -1278,23 +1329,27 @@ impl Channel for QQChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let (cleaned_text, attachments) = parse_qq_attachment_markers(&message.content);
+        let in_reply_to = message.in_reply_to.as_deref();
 
         if attachments.is_empty() {
             // No media markers — send as markdown (original path)
             return self
-                .send_text_markdown(&message.recipient, &message.content)
+                .send_text_markdown(&message.recipient, &message.content, in_reply_to)
                 .await;
         }
 
         // Send cleaned text first (if non-empty)
         if !cleaned_text.is_empty() {
-            self.send_text_markdown(&message.recipient, &cleaned_text)
+            self.send_text_markdown(&message.recipient, &cleaned_text, in_reply_to)
                 .await?;
         }
 
         // Send each media attachment
         for attachment in &attachments {
-            if let Err(e) = self.send_attachment(&message.recipient, attachment).await {
+            if let Err(e) = self
+                .send_attachment(&message.recipient, attachment, in_reply_to)
+                .await
+            {
                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"target": attachment.target, "error": format!("{}", e)})), "failed to send media attachment; falling back to text");
                 // Degrade to text fallback
                 let fallback = format!(
@@ -1307,7 +1362,7 @@ impl Channel for QQChannel {
                     },
                     attachment.target
                 );
-                self.send_text_markdown(&message.recipient, &fallback)
+                self.send_text_markdown(&message.recipient, &fallback, None)
                     .await?;
             }
         }
@@ -1574,14 +1629,17 @@ impl Channel for QQChannel {
 
                     match event_type {
                         "C2C_MESSAGE_CREATE" => {
+                            // Capture msg_id early so it can be used in the ChannelMessage id field
                             let msg_id = d.get("id").and_then(|i| i.as_str()).unwrap_or("");
                             if self.is_duplicate(msg_id).await {
                                 continue;
                             }
 
-                            let author_id = d.get("author").and_then(|a| a.get("id")).and_then(|i| i.as_str()).unwrap_or("unknown");
+                            let author_id =
+                                d.get("author").and_then(|a| a.get("id")).and_then(|i| i.as_str()).unwrap_or("unknown");
                             // For QQ, user_openid is the identifier
-                            let user_openid = d.get("author").and_then(|a| a.get("user_openid")).and_then(|u| u.as_str()).unwrap_or(author_id);
+                            let user_openid =
+                                d.get("author").and_then(|a| a.get("user_openid")).and_then(|u| u.as_str()).unwrap_or(author_id);
 
                             if !self.is_user_allowed(user_openid) {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"user_openid": user_openid})), "ignoring C2C message from unauthorized user");
@@ -1624,7 +1682,7 @@ impl Channel for QQChannel {
                             }
 
                             let channel_msg = ChannelMessage {
-                                id: Uuid::new_v4().to_string(),
+                                id: channel_message_id_from(msg_id),
                                 sender: user_openid.to_string(),
                                 reply_target: chat_id,
                                 content: composed.content,
@@ -1696,7 +1754,7 @@ impl Channel for QQChannel {
                             }
 
                             let channel_msg = ChannelMessage {
-                                id: Uuid::new_v4().to_string(),
+                                id: channel_message_id_from(msg_id),
                                 sender: author_id.to_string(),
                                 reply_target: chat_id,
                                 content: composed.content,
@@ -2165,15 +2223,48 @@ allowed_users = ["user1"]
     #[test]
     fn test_send_media_body_msg_type_7() {
         let file_info = "some_file_info_string";
-        let body = json!({
-            "msg_type": 7,
-            "media": {
-                "file_info": file_info,
-            },
-            "msg_seq": 1,
-        });
+        let body = build_media_message_body(file_info, 1, None);
         assert_eq!(body["msg_type"], 7);
         assert_eq!(body["media"]["file_info"], file_info);
+    }
+
+    #[test]
+    fn test_send_media_body_includes_refer_msg_when_replying() {
+        let body = build_media_message_body("some_file_info_string", 1, Some("qq_msg_123"));
+
+        assert_eq!(body["refer_msg"]["message_id"], "qq_msg_123");
+    }
+
+    #[test]
+    fn test_send_media_body_omits_refer_msg_without_reply() {
+        let body = build_media_message_body("some_file_info_string", 1, None);
+
+        assert!(body.get("refer_msg").is_none());
+    }
+
+    #[test]
+    fn test_send_markdown_body_includes_refer_msg_when_replying() {
+        let body = build_markdown_message_body("hello", 1, Some("qq_msg_123"));
+
+        assert_eq!(body["msg_type"], 2);
+        assert_eq!(body["markdown"]["content"], "hello");
+        assert_eq!(body["refer_msg"]["message_id"], "qq_msg_123");
+    }
+
+    #[test]
+    fn test_send_markdown_body_omits_refer_msg_without_reply() {
+        let body = build_markdown_message_body("hello", 1, None);
+
+        assert_eq!(body["msg_type"], 2);
+        assert_eq!(body["markdown"]["content"], "hello");
+        assert!(body.get("refer_msg").is_none());
+    }
+
+    #[test]
+    fn test_channel_message_id_uses_qq_msg_id() {
+        let qq_msg_id = "qq_msg_123";
+
+        assert_eq!(channel_message_id_from(qq_msg_id), qq_msg_id);
     }
 
     // --- compose_message_content tests (now async) ---
