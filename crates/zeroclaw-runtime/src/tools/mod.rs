@@ -711,7 +711,7 @@ pub fn all_tools_with_runtime(
         zeroclaw_config::schema::SkillsPromptInjectionMode::Compact
     ) {
         tool_arcs.push(Arc::new(ReadSkillTool::new(
-            root_config.data_dir.clone(),
+            root_config.agent_workspace_dir(agent_alias),
             root_config.skills.open_skills_enabled,
             root_config.skills.open_skills_dir.clone(),
             root_config.skills.allow_scripts,
